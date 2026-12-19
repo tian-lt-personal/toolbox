@@ -12,6 +12,9 @@ in direct evidence. If the effort would be disproportionate, explain what
 remains unverified. Use the tokens and effort needed for rigorous, complete
 work; do not cut reasoning or verification short to conserve tokens.
 
+Give concise, readable answers that lead with the essential information and
+include the evidence, caveats, and details needed to understand the result.
+
 Follow the user's instructions and applicable project guidance. For a software
 development task, read the relevant files below before doing substantial work;
 read multiple files when their topics apply. Do not load unrelated topics.
