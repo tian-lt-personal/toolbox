@@ -1,34 +1,36 @@
 # Toolbox
 
-Small tools to share across machines.
-
-## Git aliases
-
-Requires Bash and Git. Clone this repository and run the installer:
+Shared tools for Git and Codex. Requires Bash and standard Unix utilities;
+the Git setup also requires Git.
 
 ```bash
 git clone https://github.com/tian-lt-personal/toolbox.git
 cd toolbox
+```
+
+## Git aliases
+
+```bash
 bash git/install.sh
 ```
 
-The installer adds aliases to your global Git configuration (usually
-`~/.gitconfig`). Existing global aliases with the same names are kept, so it is
-safe to run the installer again. Repository-specific aliases can still override
-the global ones. To change or remove an alias, use `git config --global`, for
-example `git config --global --unset alias.st`.
+Adds common aliases (`st`, `co`, `br`, `ci`, `df`, `ds`, `unstage`, `last`,
+and `lg`) to your global Git config. Existing aliases are preserved. See
+[setup-git.sh](git/setup-git.sh) for their definitions.
 
-| Alias | Command | Use |
-| --- | --- | --- |
-| `git st` | `git status` | Show working tree status |
-| `git co` | `git checkout` | Switch branches or restore files |
-| `git br` | `git branch` | List or manage branches |
-| `git ci` | `git commit` | Create a commit |
-| `git df` | `git diff` | Show unstaged changes |
-| `git ds` | `git diff --staged` | Show staged changes |
-| `git unstage <path>` | `git reset HEAD -- <path>` | Unstage a path |
-| `git last` | `git log -1 HEAD` | Show the latest commit |
-| `git lg` | `git log --graph --oneline --decorate --all` | Show branch history |
+## Codex instructions
 
-The installer can be run from any working directory. You can also run
-`bash git/setup-git.sh` directly from the repository root.
+```bash
+bash codex/install.sh          # install
+bash codex/install.sh refresh  # update after pulling changes
+bash codex/install.sh uninstall # remove; cleanup is an alias
+```
+
+The installer preserves existing instructions and adds an index to the global
+Codex instructions file under `~/.codex` (or `$CODEX_HOME`). It installs topic
+files alongside it; Codex reads relevant topics as needed. Start a new session
+to load changes. Remote environments need their own installation.
+
+Edit [the index](codex/development-instructions.md) or [topic files](codex/topics/)
+and refresh to apply changes. If a global `AGENTS.override.md` is added or
+removed, refresh again. Run uninstall only when no other installer is running.
