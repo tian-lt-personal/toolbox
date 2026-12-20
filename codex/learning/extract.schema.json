@@ -1,0 +1,30 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["candidates"],
+  "properties": {
+    "candidates": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["scope", "observation", "recommendation", "explicit_preference", "evidence"],
+        "properties": {
+          "scope": {"type": "string", "enum": ["global", "research", "system-design", "architecture", "implementation", "review", "cpp", "csharp", "project"]},
+          "observation": {"type": "string"},
+          "recommendation": {"type": "string"},
+          "explicit_preference": {"type": "boolean"},
+          "evidence": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["thread_id", "turn_id"],
+              "properties": {"thread_id": {"type": "string"}, "turn_id": {"type": "string"}}
+            }
+          }
+        }
+      }
+    }
+  }
+}

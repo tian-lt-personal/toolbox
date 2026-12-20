@@ -4,7 +4,7 @@ set -euo pipefail
 usage() {
   printf 'Usage: bash codex/install.sh [install|refresh|uninstall|cleanup]\n'
   printf '  install    Install the index and topic files (default)\n'
-  printf '  refresh    Update the installed index and topic files\n'
+  printf '  refresh    Collect learnings, review proposals, and update instructions\n'
   printf '  uninstall  Remove the managed index, topics, and temporary files\n'
   printf '  cleanup    Alias for uninstall\n'
 }
@@ -154,7 +154,8 @@ trap 'rm -f "$temp_file"; if [ -n "$topic_temp" ]; then rm -f "$topic_temp"; fi'
 
 input_file=/dev/null
 if [ -f "$target" ]; then input_file=$target; fi
-if ! awk -v start="$start_marker" -v end="$end_marker" -v source="$source_file" '
+render_index() {
+  awk -v start="$start_marker" -v end="$end_marker" -v source="$source_file" '
   function insert_section( result, line) {
     print start
     while ((result = (getline line < source)) > 0) print line
@@ -176,7 +177,9 @@ if ! awk -v start="$start_marker" -v end="$end_marker" -v source="$source_file" 
     }
     if (bad) exit 1
   }
-' "$input_file" > "$temp_file"; then
+' "$input_file" > "$temp_file"
+}
+if ! render_index; then
   printf 'Error: invalid or duplicate toolbox markers or unreadable instructions; %s was not changed.\n' "$target" >&2
   exit 1
 fi
@@ -193,6 +196,20 @@ for topic in "${topics[@]}"; do
     exit 1
   fi
 done
+
+if [ "$action" = refresh ]; then
+  if command -v python3 >/dev/null 2>&1 && command -v codex >/dev/null 2>&1; then
+    if ! python3 "$script_dir/learning/refresh.py"; then
+      printf 'Warning: learning failed; continuing with the existing prompt sources.\n' >&2
+    fi
+    if ! render_index; then
+      printf 'Error: could not render updated instructions; %s was not changed.\n' "$target" >&2
+      exit 1
+    fi
+  else
+    printf 'Learning skipped: python3 and codex are required.\n' >&2
+  fi
+fi
 
 for topic in "${topics[@]}"; do
   topic_temp=$(mktemp "$topic_dir/.toolbox-topic.XXXXXXXX")
