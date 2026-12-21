@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Collect local Codex learnings and offer prompt changes during refresh."""
+"""Collect local Codex learnings and update prompt sources during refresh."""
 
 import difflib
 import fcntl
@@ -30,8 +30,8 @@ DEFAULT_CONFIG = {
     "include_roots": [],
     "exclude_roots": [],
     "max_turns_per_refresh": 12,
-    "proposal_interval_days": 7,
 }
+LEGACY_CONFIG_KEYS = {"proposal_interval_days"}
 SECRET_ASSIGNMENT = re.compile(
     r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|client[_-]?secret|"
     r"aws[_-]?secret[_-]?access[_-]?key|password|passwd|secret|authorization)\b"
@@ -78,8 +78,11 @@ def config_at(directory):
     if not path.exists():
         write_json(path, DEFAULT_CONFIG)
     config = read_json(path)
-    if not isinstance(config, dict) or set(config) - set(DEFAULT_CONFIG):
+    if not isinstance(config, dict) or set(config) - set(DEFAULT_CONFIG) - LEGACY_CONFIG_KEYS:
         raise LearningError(f"Invalid learning configuration: {path}")
+    # Older installations may still have this setting. Reconsider changed inputs
+    # on every refresh, regardless of the former proposal interval.
+    config.pop("proposal_interval_days", None)
     config = {**DEFAULT_CONFIG, **config}
     if not isinstance(config["enabled"], bool):
         raise LearningError("enabled must be true or false")
@@ -87,9 +90,8 @@ def config_at(directory):
         if not isinstance(config[key], list) or not all(isinstance(x, str) and x for x in config[key]):
             raise LearningError(f"{key} must be a list of directory paths")
         config[key] = [Path(x).expanduser().resolve() for x in config[key]]
-    for key, maximum in (("max_turns_per_refresh", 100), ("proposal_interval_days", 365)):
-        if type(config[key]) is not int or not 1 <= config[key] <= maximum:
-            raise LearningError(f"{key} must be an integer between 1 and {maximum}")
+    if type(config["max_turns_per_refresh"]) is not int or not 1 <= config["max_turns_per_refresh"] <= 100:
+        raise LearningError("max_turns_per_refresh must be an integer between 1 and 100")
     return config
 
 
@@ -405,11 +407,14 @@ def propose(codex, state, now, config):
     candidates = [c for c in state["candidates"] if c.get("id") not in resolved and c.get("scope") != "project"
                   and candidate_allowed(c, config)][-100:]
     if not candidates:
+        print("Learning: no eligible candidates for shared guidance.")
         return None
     sources = source_snapshot()
     fingerprint = digest(json.dumps({"candidates": [c["id"] for c in candidates], "sources": sources}, sort_keys=True))
     if fingerprint == state.get("last_proposal_input"):
+        print("Learning: candidates and guidance unchanged; no new proposal.")
         return None
+    print("Learning: checking candidates for prompt improvements.", flush=True)
     model_candidates = [{**c, "evidence": [{k: v for k, v in item.items() if k != "cwd"}
                                               for item in c["evidence"]]} for c in candidates]
     result = run_model(codex, LEARNING_DIR / "revise.md", LEARNING_DIR / "revise.schema.json",
@@ -493,7 +498,7 @@ def apply_changes(changes):
                 os.unlink(name)
 
 
-def review_pending(state, config):
+def apply_pending(state, config):
     pending = state.get("pending")
     if not pending:
         return
@@ -519,7 +524,7 @@ def review_pending(state, config):
             state.pop("last_proposal_input", None)
             state["last_proposal_at"] = 0
             return
-    print("\nLearning: proposed prompt changes:")
+    print("\nLearning: prompt changes:")
     for change in changes:
         print(f"\n{change['path']}: {change['rationale']}")
         for candidate_id in change["candidate_ids"]:
@@ -532,26 +537,12 @@ def review_pending(state, config):
                                     change["content"].splitlines(keepends=True),
                                     fromfile="a/" + change["path"], tofile="b/" + change["path"])
         print("".join(diff), end="")
-    if not sys.stdin.isatty():
-        print("Learning: proposal retained for review on the next interactive refresh.")
-        return
-    try:
-        answer = input("Apply these changes? [y/N, d to discard] ").strip().lower()
-    except EOFError:
-        answer = ""
-    if answer in ("y", "yes"):
-        if {name: digest(text) for name, text in source_snapshot().items()} != source_hashes:
-            raise LearningError("A prompt changed during review; refresh again for an updated proposal")
-        apply_changes(changes)
-        state["resolved"] = sorted(set(state["resolved"]) | {x for c in changes for x in c["candidate_ids"]})
-        state.pop("pending", None)
-        print("Learning: prompt changes applied; refresh will install them.")
-    elif answer == "d":
-        state["resolved"] = sorted(set(state["resolved"]) | {x for c in changes for x in c["candidate_ids"]})
-        state.pop("pending", None)
-        print("Learning: proposal discarded.")
-    else:
-        print("Learning: proposal retained for the next refresh.")
+    if {name: digest(text) for name, text in source_snapshot().items()} != source_hashes:
+        raise LearningError("A prompt changed during application; refresh again for an updated proposal")
+    apply_changes(changes)
+    state["resolved"] = sorted(set(state["resolved"]) | {x for c in changes for x in c["candidate_ids"]})
+    state.pop("pending", None)
+    print("Learning: prompt changes applied to the repository; review them with git diff.")
 
 
 def main():
@@ -579,7 +570,7 @@ def main():
             raise LearningError("codex is not on PATH")
         state_path = directory / "state.json"
         state = load_state(state_path)
-        review_pending(state, config)
+        apply_pending(state, config)
         write_json(state_path, state)
         print(f"Learning: checking local sessions (up to {config['max_turns_per_refresh']} turns).", flush=True)
         server = AppServer(codex, directory)
@@ -607,18 +598,14 @@ def main():
         else:
             print("Learning: no new completed turns.")
         now = time.time()
-        if not state.get("pending") and now - state["last_proposal_at"] >= config["proposal_interval_days"] * 86400:
-            if any(c.get("id") not in state["resolved"] and c.get("scope") != "project"
-                   and candidate_allowed(c, config) for c in state["candidates"]):
-                print("Learning: checking candidates for prompt improvements.", flush=True)
-            pending = propose(codex, state, now, config)
-            if pending:
-                state["pending"] = pending
-                write_json(state_path, state)
-                review_pending(state, config)
-            elif state.get("last_proposal_at") == now:
-                print("Learning: no prompt changes were proposed.")
+        pending = propose(codex, state, now, config)
+        if pending:
+            state["pending"] = pending
             write_json(state_path, state)
+            apply_pending(state, config)
+        elif state.get("last_proposal_at") == now:
+            print("Learning: no prompt changes were proposed.")
+        write_json(state_path, state)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ set -euo pipefail
 usage() {
   printf 'Usage: bash codex/install.sh [install|refresh|uninstall|cleanup]\n'
   printf '  install    Install the index and topic files (default)\n'
-  printf '  refresh    Collect learnings, review proposals, and update instructions\n'
+  printf '  refresh    Collect learnings, update repository guidance, and install it\n'
   printf '  uninstall  Remove the managed index, topics, and temporary files\n'
   printf '  cleanup    Alias for uninstall\n'
 }

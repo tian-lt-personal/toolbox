@@ -73,7 +73,8 @@ if schema == "extract.schema.json":
     candidates = []
     for item in payload:
         turn = item["turn"]
-        candidates.append({"scope": "cpp", "observation": "User requested compatibility analysis.",
+        candidates.append({"scope": "project" if os.environ.get("FAKE_PROJECT_ONLY") else "cpp",
+                           "observation": "User requested compatibility analysis.",
                            "recommendation": "Explain compatibility impact in C++ reviews.",
                            "explicit_preference": False,
                            "evidence": [{"thread_id": "unknown" if os.environ.get("FAKE_BAD_EVIDENCE") else turn["thread_id"],
@@ -140,14 +141,44 @@ class RefreshTests(unittest.TestCase):
     def trace_entries(self):
         return [json.loads(line) for line in self.trace.read_text().splitlines()] if self.trace.exists() else []
 
-    def test_noninteractive_proposal_is_retained_and_turns_are_deduplicated(self):
+    def make_legacy_pending(self):
+        functions = runpy.run_path(str(self.repo / "codex/learning/refresh.py"), run_name="learning_test")
+        sources = functions["source_snapshot"]()
+        candidates = [{"id": thread, "scope": "cpp", "observation": "Compatibility analysis was requested.",
+                       "recommendation": "Explain compatibility impacts.", "explicit_preference": False,
+                       "evidence": [{"thread_id": thread, "turn_id": turn, "lineage_id": thread, "cwd": cwd}]}
+                      for thread, turn, cwd in (("thread-a", "turn-a", "/allowed/project-a"),
+                                                ("thread-b", "turn-b", "/allowed/project-b"))]
+        change = {"path": "topics/cpp.md", "content": sources["topics/cpp.md"] + "- Explain compatibility impacts.\n",
+                  "candidate_ids": [c["id"] for c in candidates], "rationale": "Two sessions requested it.",
+                  "base_hash": functions["digest"](sources["topics/cpp.md"])}
+        state = {"version": 1, "processed": {"thread-a": ["turn-a"], "thread-b": ["turn-b"]},
+                 "candidates": candidates, "resolved": [], "last_proposal_at": 1,
+                 "pending": {"changes": [change],
+                             "source_hashes": {name: functions["digest"](text) for name, text in sources.items()}}}
+        directory = self.home / "toolbox-learning"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "state.json").write_text(json.dumps(state))
+
+    def test_noninteractive_refresh_updates_unstaged_repository_and_deduplicates_turns(self):
+        def git(*args):
+            return subprocess.run(["git", *args], cwd=self.repo, capture_output=True, text=True, check=True).stdout.strip()
+        git("init", "-q")
+        git("add", "codex")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "baseline")
+        head = git("rev-parse", "HEAD")
         source = self.repo / "codex/topics/cpp.md"
         before = source.read_text()
         output = self.run_installer()
-        self.assertIn("proposal retained", output)
-        self.assertEqual(source.read_text(), before)
-        self.assertEqual((self.home / "toolbox-development/cpp.md").read_text(), before)
-        self.assertEqual(len(self.state()["pending"]["changes"]), 1)
+        self.assertIn("review them with git diff", output)
+        self.assertNotEqual(source.read_text(), before)
+        self.assertIn("Explain compatibility impacts.", source.read_text())
+        self.assertEqual((self.home / "toolbox-development/cpp.md").read_text(), source.read_text())
+        self.assertEqual(git("rev-parse", "HEAD"), head)
+        self.assertEqual(git("diff", "--cached", "--name-only"), "")
+        self.assertEqual(git("diff", "--name-only"), "codex/topics/cpp.md")
+        self.assertNotIn("pending", self.state())
+        self.assertEqual(len(self.state()["resolved"]), 2)
         self.assertEqual(self.state()["processed"], {"thread-a": ["turn-a"], "thread-b": ["turn-b"]})
         self.assertEqual([x["schema"] for x in self.trace_entries()], ["extract.schema.json", "revise.schema.json"])
         self.assertNotIn("synthetic-secret", self.trace.read_text())
@@ -157,8 +188,8 @@ class RefreshTests(unittest.TestCase):
         self.run_installer()
         self.assertEqual(len(self.trace_entries()), 2)
 
-    def test_interactive_acceptance_updates_source_and_installed_topic(self):
-        output = self.run_installer(response="y")
+    def test_interactive_refresh_does_not_require_approval(self):
+        output = self.run_installer(response="")
         self.assertIn("prompt changes applied", output)
         source = (self.repo / "codex/topics/cpp.md").read_text()
         self.assertIn("Explain compatibility impacts.", source)
@@ -166,15 +197,15 @@ class RefreshTests(unittest.TestCase):
         self.assertNotIn("pending", self.state())
         self.assertEqual(len(self.state()["resolved"]), 2)
 
-    def test_interactive_index_change_is_installed_by_the_same_refresh(self):
-        self.run_installer(response="y", env=dict(self.env, FAKE_INDEX_CHANGE="1"))
+    def test_index_change_is_installed_by_the_same_refresh(self):
+        self.run_installer(env=dict(self.env, FAKE_INDEX_CHANGE="1"))
         source = (self.repo / "codex/development-instructions.md").read_text()
         self.assertIn("Explain compatibility impacts.", source)
         self.assertIn(source, (self.home / "AGENTS.md").read_text())
 
-    def test_accepted_change_is_installed_even_if_collection_then_fails(self):
-        self.run_installer()
-        output = self.run_installer(response="y", env=dict(self.env, FAKE_SERVER_FAIL="1"))
+    def test_existing_pending_change_is_installed_even_if_collection_then_fails(self):
+        self.make_legacy_pending()
+        output = self.run_installer(env=dict(self.env, FAKE_SERVER_FAIL="1"))
         self.assertIn("prompt changes applied", output)
         self.assertIn("Warning: learning failed", output)
         source = (self.repo / "codex/topics/cpp.md").read_text()
@@ -189,6 +220,23 @@ class RefreshTests(unittest.TestCase):
         self.assertTrue((self.home / "toolbox-development/cpp.md").is_file())
         self.run_installer()
         self.assertEqual(len(self.state()["processed"]), 2)
+
+    def test_failed_revision_retries_saved_candidates_on_next_refresh(self):
+        output = self.run_installer(env=dict(self.env, FAKE_CODEX_FAIL="revise.schema.json"))
+        self.assertIn("Warning: learning failed", output)
+        self.assertEqual(len(self.state()["processed"]), 2)
+        self.assertNotIn("Explain compatibility impacts.", (self.repo / "codex/topics/cpp.md").read_text())
+        output = self.run_installer()
+        self.assertIn("no new completed turns", output)
+        self.assertIn("prompt changes applied", output)
+        self.assertIn("Explain compatibility impacts.", (self.repo / "codex/topics/cpp.md").read_text())
+
+    def test_project_only_candidates_do_not_change_shared_guidance(self):
+        output = self.run_installer(env=dict(self.env, FAKE_PROJECT_ONLY="1"))
+        self.assertIn("found 2 candidates", output)
+        self.assertIn("no eligible candidates for shared guidance", output)
+        self.assertEqual([x["schema"] for x in self.trace_entries()], ["extract.schema.json"])
+        self.assertNotIn("Explain compatibility impacts.", (self.repo / "codex/topics/cpp.md").read_text())
 
     def test_excluded_project_never_reaches_model(self):
         directory = self.home / "toolbox-learning"
@@ -207,6 +255,27 @@ class RefreshTests(unittest.TestCase):
         self.assertEqual(self.state()["processed"], {"thread-a": ["turn-a"]})
         self.run_installer(env=dict(self.env, FAKE_NEW_A="1"))
         self.assertEqual(self.state()["processed"], {"thread-a": ["turn-a"], "thread-b": ["turn-b"]})
+
+    def test_new_candidates_are_checked_despite_legacy_proposal_interval(self):
+        directory = self.home / "toolbox-learning"
+        directory.mkdir(parents=True)
+        (directory / "config.json").write_text(json.dumps({"max_turns_per_refresh": 1, "proposal_interval_days": 365}))
+        output = self.run_installer()
+        self.assertIn("no prompt changes were proposed", output)
+        output = self.run_installer()
+        self.assertIn("prompt changes applied", output)
+        self.assertIn("Explain compatibility impacts.", (self.repo / "codex/topics/cpp.md").read_text())
+        self.assertEqual([x["schema"] for x in self.trace_entries()],
+                         ["extract.schema.json", "revise.schema.json", "extract.schema.json", "revise.schema.json"])
+
+    def test_unchanged_candidates_do_not_trigger_another_model_revision(self):
+        directory = self.home / "toolbox-learning"
+        directory.mkdir(parents=True)
+        (directory / "config.json").write_text(json.dumps({"exclude_roots": ["/allowed/project-b"]}))
+        self.run_installer()
+        output = self.run_installer()
+        self.assertIn("candidates and guidance unchanged", output)
+        self.assertEqual([x["schema"] for x in self.trace_entries()], ["extract.schema.json", "revise.schema.json"])
 
     def test_session_list_pagination_collects_every_page(self):
         self.run_installer(env=dict(self.env, FAKE_PAGINATE="1"))
@@ -238,32 +307,30 @@ class RefreshTests(unittest.TestCase):
         self.assertFalse((self.repo / "unsafe.md").exists())
 
     def test_changed_source_replaces_stale_proposal(self):
-        self.run_installer()
-        old_hash = self.state()["pending"]["changes"][0]["base_hash"]
+        self.make_legacy_pending()
         source = self.repo / "codex/topics/cpp.md"
         source.write_text(source.read_text() + "- A manual edit.\n")
+        edited = source.read_text()
         output = self.run_installer()
         self.assertIn("discarding the stale proposal", output)
-        change = self.state()["pending"]["changes"][0]
-        self.assertNotEqual(change["base_hash"], old_hash)
-        self.assertIn("A manual edit.", change["content"])
-        self.assertNotIn("Explain compatibility impacts.", source.read_text())
+        self.assertEqual(self.trace_entries()[-1]["payload"]["files"]["topics/cpp.md"], edited)
+        self.assertIn("A manual edit.", source.read_text())
+        self.assertIn("Explain compatibility impacts.", source.read_text())
+        self.assertNotIn("pending", self.state())
 
     def test_change_to_another_prompt_also_invalidates_the_proposal(self):
-        self.run_installer()
-        old_hashes = self.state()["pending"]["source_hashes"]
+        self.make_legacy_pending()
         source = self.repo / "codex/topics/review.md"
         source.write_text(source.read_text() + "- A manual review instruction.\n")
         output = self.run_installer()
         self.assertIn("discarding the stale proposal", output)
-        self.assertNotEqual(self.state()["pending"]["source_hashes"], old_hashes)
+        self.assertEqual(self.trace_entries()[-1]["payload"]["files"]["topics/review.md"], source.read_text())
+        self.assertNotIn("pending", self.state())
 
     def test_new_exclusion_removes_pending_proposal_and_filters_old_candidates(self):
-        self.run_installer()
+        self.make_legacy_pending()
         config_path = self.home / "toolbox-learning/config.json"
-        config = json.loads(config_path.read_text())
-        config["exclude_roots"] = ["/allowed/project-b"]
-        config_path.write_text(json.dumps(config))
+        config_path.write_text(json.dumps({"exclude_roots": ["/allowed/project-b"]}))
         output = self.run_installer()
         self.assertIn("project filter changed", output)
         self.assertNotIn("pending", self.state())
